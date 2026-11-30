@@ -371,6 +371,8 @@ export interface ToolDirDeps {
   exists?: (dir: string) => boolean;
   /** The names a folder holds, links left out; null when it cannot be listed (default {@link toolDirEntries}). */
   entries?: (dir: string) => string[] | null;
+  /** The folder a PATH entry really is, links followed; as given when it cannot be resolved (default {@link longPath}). */
+  realpath?: (dir: string) => string;
 }
 
 /** The files and folders directly in `dir`, links left out (a grant opens a link's target); null when it cannot be read. */
@@ -397,7 +399,10 @@ function withoutPnpmStore(dir: string, list: (dir: string) => string[] | null): 
  * The PATH folders under `profile` the sandbox user must read to run the toolchain (nvm, Volta,
  * Scoop, `%LOCALAPPDATA%\Programs`): existing folders only, never the profile or one of its
  * ancestors, never a folder that holds a denied path, never an ungrantable one. A folder that
- * holds pnpm's store (pnpm's home) is granted entry by entry without it.
+ * holds pnpm's store (pnpm's home) is granted entry by entry without it. Each entry is judged and
+ * granted as the folder it really is: nvm-windows puts a link outside the profile on the PATH
+ * (`C:\\nvm4w\\nodejs`) whose Node and global CLIs live in the profile, and left ungranted Git Bash
+ * could not start one ("opencode.cmd: Is a directory").
  */
 export function grantableToolDirs(
   entries: readonly string[],
@@ -407,15 +412,21 @@ export function grantableToolDirs(
 ): string[] {
   const exists = deps.exists ?? existsSync;
   const list = deps.entries ?? toolDirEntries;
+  const realpath = deps.realpath ?? ((dir: string) => longPath(dir));
   const ungrantable = UNGRANTABLE_TOOL_DIRS.map((parts) => win.join(profile, ...parts));
+  // A deny is judged as the folder it really is too. Only a folder that holds one is refused: a
+  // tool folder inside a denied sign-in home (Grok's `bin` in `.grok`) is granted, as it always was.
+  // A network share is never resolved: one that is gone would hold the start for its timeout.
+  const real = (dir: string) => (UNC_PATH.test(dir) ? dir : realpath(dir));
+  const denies = denied.map(real);
   const grantable = (dir: string) =>
-    win.isAbsolute(dir) &&
     insideWindowsPath(profile, dir) &&
     pathKey(dir) !== pathKey(profile) &&
-    !denied.some((deny) => insideWindowsPath(dir, deny)) &&
+    !denies.some((deny) => insideWindowsPath(dir, deny)) &&
     !ungrantable.some((root) => insideWindowsPath(root, dir)) &&
     exists(dir);
-  const folders = outermost(entries.filter(grantable), []);
+  const local = entries.filter((dir) => win.isAbsolute(dir) && !UNC_PATH.test(dir));
+  const folders = outermost(local.map(real).filter(grantable), []);
   return outermost(
     folders.flatMap((dir) => withoutPnpmStore(dir, list)),
     [],

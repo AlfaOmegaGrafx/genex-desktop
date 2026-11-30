@@ -1556,6 +1556,62 @@ describe("toolchain and deny paths", () => {
     ]);
   });
 
+  it("grants the profile folder a PATH link outside the profile leads to (nvm-windows' C:\\nvm4w\\nodejs)", () => {
+    // nvm-windows puts a link outside the profile on the PATH; Node and the global CLIs it names
+    // (`opencode.cmd`) live in the profile, which the sandbox user reads only where granted.
+    const link = "C:\\nvm4w\\nodejs";
+    const version = at("AppData", "Local", "nvm", "v24.18.0");
+    const toSecrets = "C:\\tools\\keys";
+    const targets: Record<string, string> = { [link]: version, [toSecrets]: at(".ssh") };
+    const disk = { exists: () => true, entries: () => null, realpath: (dir: string) => targets[dir] ?? dir };
+    const entries = [link, toSecrets, "C:\\Program Files\\Git\\cmd", link];
+    assert.deepEqual(grantableToolDirs(entries, PROFILE, [at(".ssh")], disk), [version]);
+  });
+
+  it("never grants what a PATH link must not open, and never resolves a network share", () => {
+    const share = "\\\\server\\tools";
+    const hostile: Record<string, string> = {
+      "C:\\links\\profile": PROFILE,
+      "C:\\links\\above": "C:\\Users",
+      "C:\\links\\store-apps": at("AppData", "Local", "Microsoft", "WindowsApps"),
+      "C:\\links\\keys": at(".ssh"),
+      "C:\\links\\holds-keys": at("AppData", "Roaming"),
+      "C:\\links\\elsewhere": "D:\\tools",
+    };
+    const resolved: string[] = [];
+    const disk = {
+      exists: () => true,
+      entries: () => null,
+      realpath: (dir: string) => {
+        resolved.push(dir);
+        return hostile[dir] ?? dir;
+      },
+    };
+    const denied = [at(".ssh"), at("AppData", "Roaming", "Microsoft", "Credentials")];
+    const shares = [share, "//server/tools"];
+    for (const entry of [...Object.keys(hostile), ...shares]) {
+      assert.deepEqual(grantableToolDirs([entry], PROFILE, [...denied, ...shares], disk), [], entry);
+    }
+    assert.deepEqual(
+      resolved.filter((dir) => shares.includes(dir)),
+      [],
+      "a network share was resolved",
+    );
+  });
+
+  it("still grants a tool folder inside a denied sign-in home, reached by a link or not (Grok's and Codex's bin)", () => {
+    const grokBin = at(".grok", "bin");
+    const codexLink = at("AppData", "Local", "OpenAI", "Codex", "bin");
+    const codexBin = at(".codex", "packages", "standalone", "bin");
+    const disk = {
+      exists: () => true,
+      entries: () => null,
+      realpath: (dir: string) => (dir === codexLink ? codexBin : dir),
+    };
+    const granted = grantableToolDirs([grokBin, codexLink], PROFILE, [at(".grok"), at(".codex")], disk);
+    assert.deepEqual(granted, [codexBin, grokBin]);
+  });
+
   it("grants pnpm's home without its package store, so the grant walks none of the store's files", () => {
     // srt-win's grant re-applies permissions through everything under a granted folder: granting
     // pnpm's home whole walked every package the person ever installed with pnpm.
